@@ -1,0 +1,16 @@
+{
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "cynolycus-gallery",
+	"pages_build_output_dir": "./dist",
+	"compatibility_date": "2026-12-01",
+	// Synced gallery settings (excluded folders). Local dev simulates this automatically.
+	// Before deploying: `npx wrangler kv namespace create GALLERY_KV` and paste the id below.
+	"kv_namespaces": [
+		{
+			"binding": "GALLERY_KV",
+			"id": "ab83700338e345158befece4ebe6aec3"
+		}
+	]
+	// Secrets (GOOGLE_*, CF_ACCESS_*) are NOT configured here. Locally they come from .dev.vars;
+	// in production set them with `wrangler pages secret put <NAME>`. See README.md.
+}

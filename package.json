@@ -1,0 +1,35 @@
+{
+  "name": "cynolycus-gallery",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "concurrently -k -n api,web -c magenta,cyan \"npm:dev:api\" \"node scripts/wait-for-api.mjs && vite\"",
+    "dev:web": "vite",
+    "dev:api": "wrangler pages dev --ip 127.0.0.1 --port 8788 --show-interactive-dev-session=false",
+    "build": "tsc -b && vite build",
+    "typecheck": "tsc -b",
+    "lint": "oxlint",
+    "check": "npm run typecheck && npm run lint && wrangler pages functions build --outdir .wrangler/functions-check",
+    "preview": "npm run build && wrangler pages dev --port 8788",
+    "deploy": "npm run build && wrangler pages deploy",
+    "google:authorize": "node scripts/google-authorize.mjs"
+  },
+  "dependencies": {
+    "jose": "^6.3.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261217.1",
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "concurrently": "^10.1.0",
+    "oxlint": "^1.98.0",
+    "typescript": "~7.1.2",
+    "vite": "^8.4.5",
+    "wrangler": "^4.172.1"
+  }
+}

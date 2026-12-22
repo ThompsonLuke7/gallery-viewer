@@ -1,0 +1,23 @@
+# Copy this file to .dev.vars and fill in real values. .dev.vars is gitignored: never commit it.
+# Values come from the service account JSON key downloaded from Google Cloud.
+
+GOOGLE_CLIENT_EMAIL="your-service-account@your-project.iam.gserviceaccount.com"
+GOOGLE_PRIVATE_KEY="-----BEGIN PRIVATE KEY-----\nYOUR_KEY\n-----END PRIVATE KEY-----\n"
+GOOGLE_DRIVE_FOLDER_ID="your-folder-id"
+
+# Local development only: skip the Cloudflare Access check for requests to localhost/127.0.0.1.
+# It has no effect on any other hostname. Never set it in production.
+DEV_BYPASS_ACCESS="true"
+
+# Optional: deleting (moving files to Google Drive trash). Google only lets a file's owner trash
+# it, so this is a sign-in for the account that owns the gallery files. Create a "Desktop app"
+# OAuth client, fill in the ID and secret, then run `npm run google:authorize` to add the
+# refresh token. See "Enable deleting" in README.md. Leave them out to keep the gallery read-only.
+# GOOGLE_OAUTH_CLIENT_ID="your-client-id.apps.googleusercontent.com"
+# GOOGLE_OAUTH_CLIENT_SECRET="your-client-secret"
+# GOOGLE_OAUTH_REFRESH_TOKEN="written by npm run google:authorize"
+
+# Production only. Set these with `wrangler pages secret put <NAME>`, not in this file:
+# CF_ACCESS_TEAM_DOMAIN="https://your-team.cloudflareaccess.com"
+# CF_ACCESS_AUD="your-access-application-aud-tag"
+# ALLOWED_EMAILS="you@example.com"   (optional extra allow-list)
