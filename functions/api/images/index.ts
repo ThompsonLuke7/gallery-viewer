@@ -1,11 +1,12 @@
-import type { MediaTypeFilter, SortKey } from '../../../shared/types';
+import type { SortKey } from '../../../shared/types';
 import type { Env } from '../../lib/env';
-import { listMedia } from '../../lib/google-drive';
-import { HttpError, clampInt, isValidDriveId, json } from '../../lib/http';
+import { loadGenerationFilter } from '../../lib/generation-index';
+import { listMedia, resolveViewScope } from '../../lib/google-drive';
+import { HttpError, clampInt, json } from '../../lib/http';
 import { readSettings } from '../../lib/settings';
+import { readViewParams } from '../../lib/view-params';
 
 const SORTS: readonly SortKey[] = ['newest', 'oldest', 'name'];
-const TYPES: readonly MediaTypeFilter[] = ['all', 'image', 'video'];
 
 /**
  * GET /api/images
@@ -15,23 +16,18 @@ const TYPES: readonly MediaTypeFilter[] = ['all', 'image', 'video'];
  *   type       all | image | video (default all)
  *   q          case-insensitive filename search (all words must match)
  *   starred    1 = only starred files
+ *   model      only files whose JSON sidecar names this model (preset)
+ *   lora       only files whose JSON sidecar lists this LoRA
  * Excluded folders (synced settings) are left out of aggregate views automatically.
  *   pageSize   1-500 (default 60)
  *   cursor     nextCursor from the previous page
  */
 export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
   const params = new URL(request.url).searchParams;
-
-  const folderId = params.get('folder')?.trim() || null;
-  if (folderId && !isValidDriveId(folderId)) {
-    throw new HttpError(400, 'invalid_folder', 'Invalid folder ID.');
-  }
+  const view = readViewParams(params);
 
   const sort = (params.get('sort') ?? 'newest') as SortKey;
   if (!SORTS.includes(sort)) throw new HttpError(400, 'invalid_sort', `sort must be one of: ${SORTS.join(', ')}.`);
-
-  const type = (params.get('type') ?? 'all') as MediaTypeFilter;
-  if (!TYPES.includes(type)) throw new HttpError(400, 'invalid_type', `type must be one of: ${TYPES.join(', ')}.`);
 
   const cursor = params.get('cursor') || null;
   if (cursor && cursor.length > 4096) {
@@ -39,14 +35,25 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
   }
 
   const settings = await readSettings(env);
+  const generation =
+    view.model !== null || view.lora !== null
+      ? await loadGenerationFilter(
+          env,
+          await resolveViewScope(env, view.folderId, view.recursive, settings.excludedFolderIds),
+          view.model,
+          view.lora,
+        )
+      : null;
+
   const result = await listMedia(env, {
-    folderId,
-    recursive: !['0', 'false', 'no'].includes((params.get('recursive') ?? '1').toLowerCase()),
+    folderId: view.folderId,
+    recursive: view.recursive,
     sort,
-    type,
-    starred: ['1', 'true'].includes((params.get('starred') ?? '').toLowerCase()),
+    type: view.type,
+    starred: view.starred,
     excludedFolderIds: settings.excludedFolderIds,
-    search: (params.get('q') ?? '').trim().slice(0, 200),
+    search: view.search,
+    generation,
     pageSize: clampInt(params.get('pageSize'), 1, 500, 60),
     cursor,
   });

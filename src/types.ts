@@ -9,4 +9,8 @@ export interface MediaQuery {
   search: string;
   type: MediaTypeFilter;
   starredOnly: boolean;
+  /** Only files made with this model (preset name from the JSON sidecar). */
+  model: string | null;
+  /** Only files made with this LoRA. */
+  lora: string | null;
 }

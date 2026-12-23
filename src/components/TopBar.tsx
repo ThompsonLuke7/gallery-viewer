@@ -1,4 +1,4 @@
-import type { RefObject } from 'react';
+import type { ReactNode, RefObject } from 'react';
 import type { MediaTypeFilter, SortKey } from '../types';
 import { CloseIcon, GridLargeIcon, GridSmallIcon, Logo, MenuIcon, RefreshIcon, SearchIcon, StarIcon } from './Icons';
 
@@ -20,6 +20,8 @@ interface TopBarProps {
   onToggleSidebar: () => void;
   refreshing: boolean;
   onRefresh: () => void;
+  /** The model / LoRA filter menu. */
+  filters: ReactNode;
 }
 
 const TYPE_OPTIONS: Array<{ value: MediaTypeFilter; label: string }> = [
@@ -43,6 +45,7 @@ export function TopBar({
   onToggleSidebar,
   refreshing,
   onRefresh,
+  filters,
 }: TopBarProps) {
   return (
     <header className="topbar">
@@ -94,6 +97,8 @@ export function TopBar({
         >
           <StarIcon filled={starredOnly} />
         </button>
+
+        {filters}
 
         <div className="segmented" role="radiogroup" aria-label="Media type">
           {TYPE_OPTIONS.map((option) => (

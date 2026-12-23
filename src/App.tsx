@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ConfirmDialog } from './components/ConfirmDialog';
+import { FilterMenu } from './components/FilterMenu';
 import { Gallery, type ActivateModifiers } from './components/Gallery';
-import { AlertIcon, CloseIcon, EyeOffIcon, ImageIcon, SearchIcon, StarIcon } from './components/Icons';
+import { AlertIcon, CloseIcon, EyeOffIcon, FilterIcon, ImageIcon, SearchIcon, StarIcon } from './components/Icons';
 import { DELETE_UNAVAILABLE_HINT, ImageViewer } from './components/ImageViewer';
+import type { FilterPick } from './components/MetadataPanel';
 import { SelectionBar } from './components/SelectionBar';
 import { Sidebar } from './components/Sidebar';
 import { Toaster } from './components/Toaster';
@@ -20,11 +22,13 @@ import {
   usePersistentState,
 } from './hooks/usePersistentState';
 import { useSettings } from './hooks/useSettings';
+import { useSummary } from './hooks/useSummary';
 import { useToasts } from './hooks/useToasts';
 import { useVisibleInterval } from './hooks/useVisibleInterval';
 import { isAuthError, restoreFiles, starFiles, toApiError, trashFiles, type ApiError } from './lib/api';
 import { formatRelative } from './lib/format';
-import type { FolderInfo, MediaItem, MediaTypeFilter, SortKey } from './types';
+import { SIDEBAR_DEFAULT, applySidebarWidth, clampSidebarWidth } from './lib/sidebar-width';
+import type { FolderInfo, KindCounts, MediaItem, MediaTypeFilter, SortKey } from './types';
 import './App.css';
 
 const REFRESH_INTERVAL_MS = 30_000;
@@ -37,6 +41,18 @@ const EMPTY_SELECTION: ReadonlySet<string> = new Set();
 
 function countLabel(n: number): string {
   return `${n.toLocaleString()} ${n === 1 ? 'item' : 'items'}`;
+}
+
+function jsonLabel(n: number): string {
+  return `${n.toLocaleString()} JSON ${n === 1 ? 'file' : 'files'}`;
+}
+
+/** "3 videos", "2 images and 1 video" */
+function kindsLabel(counts: KindCounts): string {
+  const parts: string[] = [];
+  if (counts.image > 0) parts.push(`${counts.image.toLocaleString()} ${counts.image === 1 ? 'image' : 'images'}`);
+  if (counts.video > 0) parts.push(`${counts.video.toLocaleString()} ${counts.video === 1 ? 'video' : 'videos'}`);
+  return parts.join(' and ');
 }
 
 function isTypingTarget(target: EventTarget | null): boolean {
@@ -61,9 +77,13 @@ export default function App() {
   const [sort, setSort] = usePersistentState<SortKey>('cg.sort', 'newest', oneOf(SORT_KEYS));
   const [type, setType] = usePersistentState<MediaTypeFilter>('cg.type', 'all', oneOf(TYPE_FILTERS));
   const [starredOnly, setStarredOnly] = usePersistentState('cg.starredOnly', false, isBoolean);
+  const [model, setModel] = usePersistentState<string | null>('cg.model', null, isNullableString);
+  const [lora, setLora] = usePersistentState<string | null>('cg.lora', null, isNullableString);
   const [thumbSize, setThumbSize] = usePersistentState('cg.thumbSize', 280, isNumber);
+  const [sidebarWidth, setSidebarWidth] = usePersistentState('cg.sidebarWidth', SIDEBAR_DEFAULT, isNumber);
   const [toggledList, setToggledList] = usePersistentState<string[]>('cg.toggledFolders', [], isStringArray);
-  const [infoOpen, setInfoOpen] = usePersistentState('cg.infoOpen', false, isBoolean);
+  // Open by default so a file's prompt, model and LoRAs show as soon as it's opened.
+  const [infoOpen, setInfoOpen] = usePersistentState('cg.detailsOpen', true, isBoolean);
 
   const [searchInput, setSearchInput] = useState('');
   const search = useDebouncedValue(searchInput.trim(), 300);
@@ -73,18 +93,35 @@ export default function App() {
 
   const folders = useFolders();
   const { settings, refresh: refreshSettings, setExcluded } = useSettings();
-  const media = useMediaList({ folderId, recursive, sort, search, type, starredOnly });
+  const media = useMediaList({ folderId, recursive, sort, search, type, starredOnly, model, lora });
   const { toasts, show: showToast, dismiss: dismissToast } = useToasts();
   const { refresh: refreshFolders } = folders;
   const { refresh: refreshMedia, patchItems, removeItems, unhideItems, trackEdit } = media;
   const canDelete = settings.canDelete;
+  const generationFiltered = model !== null || lora !== null;
+
+  // Counts and model / LoRA options. Once newly read sidecars arrive, a filtered list may gain files.
+  const summary = useSummary({ folderId, recursive, search, type, starredOnly, model, lora }, () => {
+    if (generationFiltered) void refreshMedia();
+  });
+  const { refresh: refreshSummary } = summary;
 
   const refreshAll = useCallback(() => {
     void refreshFolders();
     void refreshSettings();
     void refreshMedia();
-  }, [refreshFolders, refreshSettings, refreshMedia]);
+    refreshSummary();
+  }, [refreshFolders, refreshSettings, refreshMedia, refreshSummary]);
   useVisibleInterval(refreshAll, REFRESH_INTERVAL_MS);
+
+  // Sidebar width: a CSS variable, so the drag handle can update it without re-rendering.
+  useLayoutEffect(() => {
+    applySidebarWidth(sidebarWidth);
+    const onResize = () => applySidebarWidth(sidebarWidth);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, [sidebarWidth]);
+  const changeSidebarWidth = useCallback((width: number) => setSidebarWidth(clampSidebarWidth(width)), [setSidebarWidth]);
 
   // Forget a remembered folder that no longer exists.
   const folderMissing =
@@ -98,7 +135,7 @@ export default function App() {
   // New query: start at the top.
   useEffect(() => {
     window.scrollTo({ top: 0 });
-  }, [folderId, recursive, sort, search, type, starredOnly]);
+  }, [folderId, recursive, sort, search, type, starredOnly, model, lora]);
 
   const selectedFolder = folders.data?.folders.find((f) => f.id === folderId) ?? null;
   const toggled = useMemo(() => new Set(toggledList), [toggledList]);
@@ -126,6 +163,7 @@ export default function App() {
       try {
         await setExcluded(id, hide);
         void refreshMedia();
+        refreshSummary();
       } catch (err) {
         showToast({
           tone: 'error',
@@ -133,7 +171,7 @@ export default function App() {
         });
       }
     },
-    [setExcluded, refreshMedia, showToast],
+    [setExcluded, refreshMedia, refreshSummary, showToast],
   );
 
   // ------------------------------------------------------------ Navigation
@@ -152,6 +190,24 @@ export default function App() {
     setMobileSidebarOpen(false);
   }, [setFolderId, setStarredOnly]);
 
+  /** Clears every filter that hides files in this view (the Starred page keeps its stars). */
+  const clearFilters = useCallback(() => {
+    setType('all');
+    setModel(null);
+    setLora(null);
+    setSearchInput('');
+    if (folderId !== null) setStarredOnly(false);
+  }, [folderId, setType, setModel, setLora, setStarredOnly]);
+
+  const filterFromViewer = useCallback(
+    (pick: FilterPick) => {
+      if (pick.model !== undefined) setModel(pick.model);
+      if (pick.lora !== undefined) setLora(pick.lora);
+      setViewerId(null);
+    },
+    [setModel, setLora],
+  );
+
   const toggleSidebar = () => {
     if (isMobile) setMobileSidebarOpen((open) => !open);
     else setDesktopSidebarOpen((open) => !open);
@@ -162,7 +218,7 @@ export default function App() {
   const [selection, setSelection] = useState<ReadonlySet<string>>(EMPTY_SELECTION);
   const anchorRef = useRef<string | null>(null);
   // A new query starts with nothing selected (render-time state adjustment).
-  const queryKey = JSON.stringify([folderId, recursive, sort, search, type, starredOnly]);
+  const queryKey = JSON.stringify([folderId, recursive, sort, search, type, starredOnly, model, lora]);
   const [selectionQueryKey, setSelectionQueryKey] = useState(queryKey);
   if (selectionQueryKey !== queryKey) {
     setSelectionQueryKey(queryKey);
@@ -266,6 +322,7 @@ export default function App() {
       }
 
       const outcome = await trackEdit(starFiles(ids, starred));
+      refreshSummary();
       if (outcome.failed.length > 0) {
         const failed = new Set(outcome.failed.map((f) => f.id));
         if (leavesView) unhideItems(failed);
@@ -286,7 +343,7 @@ export default function App() {
         });
       }
     },
-    [advanceViewerPast, removeItems, patchItems, trackEdit, unhideItems, showToast],
+    [advanceViewerPast, removeItems, patchItems, trackEdit, unhideItems, showToast, refreshSummary],
   );
 
   const toggleStar = useCallback(
@@ -318,21 +375,31 @@ export default function App() {
   );
 
   const undoDelete = useCallback(
-    async (ids: string[]) => {
+    async (ids: string[], sidecars: string[]) => {
       const toastId = showToast({ message: `Restoring ${countLabel(ids.length)}…`, busy: true, duration: null });
-      const outcome = await trackEdit(restoreFiles(ids));
+      const outcome = await trackEdit(restoreFiles([...ids, ...sidecars]));
       unhideItems(ids);
+      refreshSummary();
+      const mediaIds = new Set(ids);
+      const failedMedia = outcome.failed.filter((f) => mediaIds.has(f.id));
+      const failedJson = outcome.failed.filter((f) => !mediaIds.has(f.id));
+      const restored = outcome.succeeded.filter((id) => mediaIds.has(id)).length;
       showToast(
-        outcome.failed.length > 0
+        failedMedia.length > 0
           ? {
               tone: 'error',
-              message: `Couldn't restore ${countLabel(outcome.failed.length)}: ${outcome.failed[0].message}`,
+              message: `Couldn't restore ${countLabel(failedMedia.length)}: ${failedMedia[0].message}`,
             }
-          : { message: `Restored ${countLabel(outcome.succeeded.length)}` },
+          : failedJson.length > 0
+            ? {
+                tone: 'error',
+                message: `Restored ${countLabel(restored)}, but not ${jsonLabel(failedJson.length)}: ${failedJson[0].message}`,
+              }
+            : { message: `Restored ${countLabel(restored)}` },
         toastId,
       );
     },
-    [showToast, trackEdit, unhideItems],
+    [showToast, trackEdit, unhideItems, refreshSummary],
   );
 
   const performDelete = useCallback(
@@ -356,8 +423,11 @@ export default function App() {
         }),
       );
 
+      refreshSummary();
       const restored = outcome.succeeded;
-      const undo = restored.length > 0 ? { label: 'Undo', onClick: () => void undoDelete(restored) } : undefined;
+      const sidecars = outcome.sidecars;
+      const undo =
+        restored.length > 0 ? { label: 'Undo', onClick: () => void undoDelete(restored, sidecars) } : undefined;
       if (outcome.failed.length > 0) {
         unhideItems(outcome.failed.map((f) => f.id));
         showToast(
@@ -371,11 +441,14 @@ export default function App() {
           progressId,
         );
       } else {
-        const name = items.length === 1 ? `“${items[0].name}”` : countLabel(restored.length);
+        const name =
+          items.length === 1
+            ? `“${items[0].name}”${sidecars.length > 0 ? ' and its JSON file' : ''}`
+            : `${countLabel(restored.length)}${sidecars.length > 0 ? ` and ${jsonLabel(sidecars.length)}` : ''}`;
         showToast({ message: `Moved ${name} to trash`, action: undo }, progressId);
       }
     },
-    [advanceViewerPast, removeItems, showToast, trackEdit, unhideItems, undoDelete],
+    [advanceViewerPast, removeItems, showToast, trackEdit, unhideItems, undoDelete, refreshSummary],
   );
 
   // ------------------------------------------------------------ Viewer
@@ -459,10 +532,28 @@ export default function App() {
 
   const title = selectedFolder ? selectedFolder.name : starredOnly ? 'Starred' : 'All media';
   const breadcrumb = selectedFolder?.path.split('/').slice(0, -1).join(' / ');
-  const itemCount =
-    media.status === 'ready'
-      ? `${media.items.length.toLocaleString()}${media.hasMore ? '+' : ''} ${media.items.length === 1 && !media.hasMore ? 'item' : 'items'}`
-      : null;
+
+  // How many files show, and how many the filters hide. A fully loaded list is exact (and
+  // reflects stars/deletes instantly); otherwise the server's count is used.
+  const counts = summary.current?.counts ?? null;
+  let itemCount: string | null = null;
+  let hidden: KindCounts | null = null;
+  if (media.status === 'ready') {
+    const total = counts ? counts.matching.image + counts.matching.video : null;
+    const shown = !media.hasMore ? media.items.length : (total ?? media.items.length);
+    const more = media.hasMore && (total === null || summary.current?.truncated);
+    itemCount = `${shown.toLocaleString()}${more ? '+' : ''} ${shown === 1 && !more ? 'item' : 'items'}`;
+  }
+  if (counts) {
+    // On the Starred page the stars are the view itself, not a filter.
+    const base = folderId === null && starredOnly ? counts.starred : counts.scope;
+    hidden = {
+      image: Math.max(0, base.image - counts.matching.image),
+      video: Math.max(0, base.video - counts.matching.video),
+    };
+    if (hidden.image + hidden.video === 0) hidden = null;
+  }
+  const filtersActive = type !== 'all' || generationFiltered || search !== '' || (folderId !== null && starredOnly);
   const clampedThumb = Math.min(THUMB_MAX, Math.max(THUMB_MIN, thumbSize));
 
   const layoutClasses = ['layout'];
@@ -499,6 +590,20 @@ export default function App() {
           onToggleSidebar={toggleSidebar}
           refreshing={media.refreshing}
           onRefresh={refreshAll}
+          filters={
+            <FilterMenu
+              type={type}
+              onTypeChange={setType}
+              model={model}
+              onModelChange={setModel}
+              lora={lora}
+              onLoraChange={setLora}
+              models={summary.last?.models ?? null}
+              loras={summary.last?.loras ?? null}
+              stale={summary.current === null}
+              scanRemaining={summary.scanRemaining}
+            />
+          }
         />
       )}
 
@@ -519,6 +624,8 @@ export default function App() {
           excluded={excluded}
           canExclude={settings.settingsAvailable}
           onExcludedChange={changeExcluded}
+          width={sidebarWidth}
+          onWidthChange={changeSidebarWidth}
         />
         {isMobile && mobileSidebarOpen && (
           <div className="sidebar-backdrop" onClick={() => setMobileSidebarOpen(false)} aria-hidden="true" />
@@ -540,8 +647,31 @@ export default function App() {
                   </button>
                 </span>
               )}
+              {model && (
+                <FilterChip label="Model" value={model} onRemove={() => setModel(null)} />
+              )}
+              {lora && <FilterChip label="LoRA" value={lora} onRemove={() => setLora(null)} />}
               {search && <span className="chip">Matching “{search}”</span>}
-              {itemCount && <span>{itemCount}</span>}
+              {itemCount && (
+                <span className="item-count">
+                  {itemCount}
+                  {hidden && filtersActive && (
+                    <button
+                      type="button"
+                      className="hidden-count"
+                      onClick={clearFilters}
+                      title={`${kindsLabel(hidden)} hidden by your filters. Click to clear the filters.`}
+                    >
+                      ({(hidden.image + hidden.video).toLocaleString()} hidden)
+                    </button>
+                  )}
+                </span>
+              )}
+              {generationFiltered && summary.scanRemaining !== null && (
+                <span className="muted scan-status">
+                  <span className="spinner spinner-small" /> Reading generation data…
+                </span>
+              )}
               <LastUpdated timestamp={media.lastUpdated} />
             </div>
           </div>
@@ -568,7 +698,13 @@ export default function App() {
           {media.status === 'error' && media.error ? (
             <ErrorState error={media.error} onRetry={media.reload} />
           ) : media.status === 'ready' && media.items.length === 0 && !media.hasMore ? (
-            <EmptyState search={search} starredOnly={starredOnly} />
+            <EmptyState
+              search={search}
+              starredOnly={starredOnly}
+              filtered={filtersActive}
+              hiddenLabel={hidden ? kindsLabel(hidden) : null}
+              onClearFilters={clearFilters}
+            />
           ) : (
             <Gallery
               items={media.items}
@@ -603,6 +739,7 @@ export default function App() {
           onToggleStar={viewerToggleStar}
           onDelete={viewerDelete}
           canDelete={canDelete}
+          onFilter={filterFromViewer}
         />
       )}
 
@@ -621,10 +758,14 @@ export default function App() {
           <p>
             {pendingDelete.items.length === 1 ? (
               <>
-                “<strong>{pendingDelete.items[0].name}</strong>” will be moved to your Google Drive trash.
+                “<strong>{pendingDelete.items[0].name}</strong>” will be moved to your Google Drive trash. So will
+                its JSON file, if it has one that no other file uses.
               </>
             ) : (
-              <>These files will be moved to your Google Drive trash.</>
+              <>
+                These files will be moved to your Google Drive trash. So will their JSON files, unless other files
+                still use them.
+              </>
             )}{' '}
             You can restore {pendingDelete.items.length === 1 ? 'it' : 'them'} from Drive's trash for 30 days.
           </p>
@@ -670,7 +811,32 @@ function ErrorState({ error, onRetry }: { error: ApiError; onRetry: () => void }
   );
 }
 
-function EmptyState({ search, starredOnly }: { search: string; starredOnly: boolean }) {
+function FilterChip({ label, value, onRemove }: { label: string; value: string; onRemove: () => void }) {
+  return (
+    <span className="chip chip-filter" title={`${label}: ${value}`}>
+      <span className="chip-label">{label}</span>
+      <span className="chip-value">{value}</span>
+      <button type="button" className="chip-remove" onClick={onRemove} aria-label={`Remove ${label} filter`}>
+        <CloseIcon size={12} />
+      </button>
+    </span>
+  );
+}
+
+function EmptyState({
+  search,
+  starredOnly,
+  filtered,
+  hiddenLabel,
+  onClearFilters,
+}: {
+  search: string;
+  starredOnly: boolean;
+  filtered: boolean;
+  /** What the filters hide, e.g. "3 videos". */
+  hiddenLabel: string | null;
+  onClearFilters: () => void;
+}) {
   let icon = <ImageIcon size={36} />;
   let heading = 'Nothing here yet';
   let text = 'This folder has no images or videos yet. New files show up automatically.';
@@ -678,6 +844,10 @@ function EmptyState({ search, starredOnly }: { search: string; starredOnly: bool
     icon = <SearchIcon size={36} />;
     heading = 'No matches';
     text = `No filenames match “${search}” in this view.`;
+  } else if (filtered && hiddenLabel) {
+    icon = <FilterIcon size={36} />;
+    heading = 'Nothing matches these filters';
+    text = `${hiddenLabel} in this view ${hiddenLabel.startsWith('1 ') ? 'is' : 'are'} hidden by your filters.`;
   } else if (starredOnly) {
     icon = <StarIcon size={36} />;
     heading = 'No starred items';
@@ -688,6 +858,11 @@ function EmptyState({ search, starredOnly }: { search: string; starredOnly: bool
       {icon}
       <h2>{heading}</h2>
       <p>{text}</p>
+      {filtered && hiddenLabel && (
+        <button type="button" className="btn btn-primary" onClick={onClearFilters}>
+          Clear filters
+        </button>
+      )}
     </div>
   );
 }

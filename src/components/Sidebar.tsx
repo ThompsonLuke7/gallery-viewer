@@ -2,6 +2,7 @@ import { useMemo } from 'react';
 import type { ApiError } from '../lib/api';
 import type { FolderInfo, FoldersResponse } from '../types';
 import { AlertIcon, ChevronRightIcon, EyeIcon, EyeOffIcon, FolderIcon, LibraryIcon, StarIcon } from './Icons';
+import { SidebarResizer } from './SidebarResizer';
 
 interface TreeNode {
   folder: FolderInfo;
@@ -38,6 +39,9 @@ interface SidebarProps {
   /** False when the server can't store settings (no KV binding). */
   canExclude: boolean;
   onExcludedChange: (id: string, excluded: boolean) => void;
+  /** Width in px (desktop); the drag handle reports changes through onWidthChange. */
+  width: number;
+  onWidthChange: (width: number) => void;
   className?: string;
 }
 
@@ -56,6 +60,8 @@ export function Sidebar({
   excluded,
   canExclude,
   onExcludedChange,
+  width,
+  onWidthChange,
   className = '',
 }: SidebarProps) {
   const tree = useMemo(() => (folders ? buildTree(folders.folders) : null), [folders]);
@@ -131,6 +137,8 @@ export function Sidebar({
         <span className="switch" aria-hidden="true" />
         <span>Include subfolders</span>
       </label>
+
+      <SidebarResizer width={width} onChange={onWidthChange} />
     </aside>
   );
 }

@@ -7,19 +7,21 @@ Your Colab notebooks don't need any changes. Anything they save into the Drive f
 ## Features
 
 - Responsive masonry grid with large thumbnails and a size slider. Drive's reported dimensions are used, so tiles don't jump around as images load.
-- Collapsible folder tree. Folders are discovered recursively, and an "include subfolders" toggle controls whether a folder shows its subfolders' files.
+- Collapsible folder tree. Folders are discovered recursively, and an "include subfolders" toggle controls whether a folder shows its subfolders' files. Drag the sidebar's right edge to make it wider or narrower (or focus the edge and use ← / →; double-click resets it). The width is remembered.
 - Filename search (every word must match, case-insensitive), sort by newest, oldest or filename, and an All / Images / Videos filter.
+- **Model and LoRA filters:** the filter button in the top bar lists every model and LoRA in the current view, with counts, read from the JSON file saved with each output. Pick one to show only media made with it. Clicking the model or a LoRA in the details panel does the same.
+- **Hidden counts:** when filters hide part of a folder, the header says so, for example "12 items (3 hidden)". Hover for what's hidden; click to clear the filters.
 - Lazy loading and infinite scroll.
 - Silent auto-refresh every 30 s while the tab is visible. It picks up new, changed and deleted files without losing your scroll position.
 - Full-screen viewer:
-  - Keys: ← / → to navigate, Esc to close, I for details, D to download, F for full screen, S to star, Delete to move to trash. Touch: swipe to navigate.
+  - Keys: ← / → to navigate, Esc to close, I to show or hide details, D to download, F for full screen, S to star, Delete to move to trash. Touch: swipe to navigate.
   - Shows the thumbnail first, then swaps in the original once it loads.
   - Original download.
-- Details panel with dimensions, size, dates, folder and MD5. It also reads PNG text chunks, so prompts and parameters embedded by Automatic1111, ComfyUI and similar tools are shown and can be copied.
+- **Details panel** (open by default; the choice is remembered) with the generation data from the output's JSON file: model and checkpoint, LoRAs with strengths, prompt and negative prompt (with copy buttons), seed, size, steps, guidance, scheduler or sampler, frames, generation time, GPU and the raw JSON. Below that: dimensions, size, dates, folder and MD5. For a PNG with no JSON file, it reads the PNG's text chunks instead, so prompts embedded by Automatic1111, ComfyUI and similar tools still show up. See [Generation data](#generation-data).
 - Video playback with seeking (HTTP Range passthrough). Video tiles start playing, muted, when you hover over them with a mouse. This is off on touch screens and when the OS asks for reduced motion.
 - **Stars:** click the star on a tile (or press S in the viewer). **Starred** in the sidebar shows every starred item, and the star button in the top bar limits any folder to starred items.
 - **Selecting:** hover over a tile and click its circle, or long-press on a touch screen. While anything is selected, clicking a tile toggles it, Shift-click selects a range, and Ctrl/Cmd-click works any time. Keys: Ctrl/Cmd+A selects everything loaded, Esc clears, S stars, Delete moves to trash.
-- **Deleting** moves files to your Google Drive trash, with Undo. They can also be restored from Drive's trash for 30 days. It is off until you [enable it](#enable-deleting).
+- **Deleting** moves files to your Google Drive trash, with Undo. Each file's JSON goes with it, unless another file in the folder still uses it: an upscale shares its source's JSON, and a video job's `metadata.json` goes with the job's last file. Undo restores both, and both can be restored from Drive's trash for 30 days. It is off until you [enable it](#enable-deleting).
 - **Hiding folders:** the eye button on a folder hides it and its subfolders from All media, Starred and parent folders. You can still open it from the sidebar. The setting is stored server-side, so it applies on every device.
 
 ## Architecture
@@ -52,8 +54,10 @@ src/                         React frontend
     MetadataPanel.tsx        details + embedded PNG metadata
     SelectionBar.tsx         actions for selected items
     ConfirmDialog.tsx, Toaster.tsx
-    Sidebar.tsx, TopBar.tsx, Icons.tsx
-  hooks/                     useMediaList (pagination/refresh/optimistic edits), useSettings, useFolders, ...
+    FilterMenu.tsx           type / model / LoRA filter popover
+    Sidebar.tsx, SidebarResizer.tsx, TopBar.tsx, Icons.tsx
+  hooks/                     useMediaList (pagination/refresh/optimistic edits), useSummary (counts, facets,
+                             background metadata scan), useSettings, useFolders, ...
   lib/                       API client, formatting, PNG text-chunk parser
 functions/                   Cloudflare Pages Functions (each file under api/ is a route)
   api/
@@ -63,6 +67,9 @@ functions/                   Cloudflare Pages Functions (each file under api/ is
     images/[id].ts           GET /api/images/:id
     thumbnails/[id].ts       GET /api/thumbnails/:id
     videos/[id].ts           GET /api/videos/:id
+    summary.ts               GET /api/summary
+    generation/[id].ts       GET /api/generation/:id
+    generation/scan.ts       POST /api/generation/scan
     files/star.ts            POST /api/files/star
     files/trash.ts           POST /api/files/trash
     files/restore.ts         POST /api/files/restore
@@ -73,6 +80,10 @@ functions/                   Cloudflare Pages Functions (each file under api/ is
     google-drive.ts          token cache, Drive client, folder tree, listing, streaming, star/trash
     access.ts                Cloudflare Access JWT verification
     settings.ts              synced settings in Workers KV
+    generation.ts            JSON sidecar pairing and parsing (pure)
+    generation-index.ts      model/LoRA index in KV, counts and facets, background scan
+    view-params.ts           shared query parsing for /api/images and /api/summary
+    trash.ts                 deleting files together with the JSON sidecars they leave behind
     batch.ts, http.ts, env.ts
 scripts/
   google-authorize.mjs       one-time owner sign-in for deleting (npm run google:authorize)
@@ -147,7 +158,7 @@ npx wrangler pages project create cynolycus-gallery --production-branch main
 npx wrangler kv namespace create GALLERY_KV
 ```
 
-Paste the `id` that the last command prints into `wrangler.jsonc`, replacing `REPLACE_WITH_KV_NAMESPACE_ID`. Deploys fail until you do. The namespace stores the hidden-folder list and nothing else.
+Paste the `id` that the last command prints into `wrangler.jsonc`, replacing `REPLACE_WITH_KV_NAMESPACE_ID`. Deploys fail until you do. The namespace stores the hidden-folder list and the model/LoRA index (see [Generation data](#generation-data)).
 
 Add the secrets to the production environment. Either enter them one at a time:
 
@@ -234,16 +245,29 @@ All routes require a Cloudflare Access session. Errors are JSON: `{ "error": { "
 | `GET /api/settings` | `{ excludedFolderIds, settingsAvailable, canDelete }`: hidden folders, plus whether KV and deleting are configured. |
 | `POST /api/settings/excluded-folders` | `{ folderId, excluded }`: hides or shows a folder (with its subfolders). The root can't be hidden. |
 | `POST /api/files/star` | `{ ids, starred }`: stars or unstars up to 20 files. Returns per-file `results`. |
-| `POST /api/files/trash` | `{ ids }`: moves up to 20 files to Google Drive trash. Needs [deleting enabled](#enable-deleting). |
-| `POST /api/files/restore` | `{ ids }`: restores up to 20 files from the trash (used by Undo). |
+| `POST /api/files/trash` | `{ ids }`: moves up to 10 files to Google Drive trash, with the JSON files nothing else in their folders uses. Each result lists the JSON files trashed with it as `sidecars`. Needs [deleting enabled](#enable-deleting). |
+| `POST /api/files/restore` | `{ ids }`: restores up to 20 files or JSON sidecars from the trash (used by Undo). |
+| `GET /api/summary` | Counts and filter options for a view. Takes the same query as `/api/images` (except `sort`, `pageSize`, `cursor`). Returns `counts` (`scope`, `starred` and `matching`, each `{ image, video }`), `models` and `loras` (`[{ name, count }]`), `pendingMetadata` (JSON files not indexed yet) and `truncated`. |
+| `GET /api/generation/:id` | Generation data for one image or video: `{ generation, source: { name, shared }, raw }`, or all `null` when it has no JSON file. `shared` means it came from a folder-wide `metadata.json`. |
+| `POST /api/generation/scan` | `{ folder?, recursive? }`: reads up to 25 unindexed JSON files (the given folder's first) into the index. Returns `{ indexed, remaining }`. The gallery calls it by itself. |
 
-`/api/images` also takes `starred=1` (only starred items). Hidden folders are left out of every listing except when that folder itself is the one being listed.
+`/api/images` and `/api/summary` also take `starred=1` (only starred items), `model` and `lora` (exact names, as `/api/summary` lists them). Hidden folders are left out of every listing except when that folder itself is the one being listed.
 
 Notes:
 
 - Drive's own `name contains` operator only matches word prefixes, so the server does filename search itself. It scans pages of results and resumes exactly where the previous page stopped.
 - Drive's `starred = true` search only works when the query names exactly one parent folder. So starred views use the same server-side scan as search and filter on each file's `starred` flag, which Drive reports correctly.
 - If the root has more than 40 folders, listing switches from a `'<id>' in parents` query to scanning everything the service account can see and filtering it to the root's folder tree. Keep the service account shared on only this folder for best performance.
+
+## Generation data
+
+The studio notebooks save a JSON file with every output, so the gallery reads model, LoRA, prompt and parameter details from there. Nothing needs to change in the notebooks.
+
+- **Which JSON belongs to a file**, in order: a JSON with the same name (`image_03_seed42.png` → `image_03_seed42.json`); else the longest JSON name the file's name starts with, followed by `_`, `-`, `.` or a space (`image_03_seed42_upscaled.png` → `image_03_seed42.json`); else the folder's `metadata.json` (video jobs, including `opening_frame.png`). Matching ignores case.
+- **What's read:** the model is the job's preset name (`request.preset`), the LoRAs are `request.loras[].name`, and the rest comes from `request` and `settings`. Other JSON shapes work as long as they have a top-level `prompt`, `model` or `preset`.
+- **Details panel:** downloads and parses the JSON when you open a file (and the next one, in the background).
+- **Filters:** need every JSON's model and LoRAs up front, so the server keeps a small index in KV (key `generation-index:v1`: per JSON file its modified time, model and LoRA names). When the gallery sees unindexed files, it reads them in the background, 25 per request, and the header shows "Reading generation data…". The first time, ~650 JSON files take about 2 minutes. After that only new or edited files are read, so new outputs show up in the filters within a minute or so. Deleted JSON files drop out of the index on the next pass.
+- Without a KV namespace the index lives only in memory, so each new Worker isolate starts over. It still works, just slower.
 
 ## Troubleshooting
 
@@ -260,4 +284,5 @@ Notes:
 | `owner_auth_failed` | The owner refresh token was revoked or expired. This happens after 7 days if the OAuth app is still in *Testing*. Publish the app, then run `npm run google:authorize` again and update the production secret. |
 | `insufficient_permissions` | Google refused to trash the file. The signed-in account doesn't own it (for example, a file someone else uploaded to the folder). |
 | `settings_unavailable` | No KV namespace is bound as `GALLERY_KV`. Create one and put its id in `wrangler.jsonc` (see [Deploy](#3-deploy-to-cloudflare-pages)). |
+| Model / LoRA lists are empty or a file shows "No generation data" | The JSON hasn't been indexed yet (wait for "Reading generation data…" to finish), or the file has no JSON next to it and no `metadata.json` in its folder. Uploaded, upscaled-in-place and character-swap files often don't. |
 | `cross_origin` | A `POST` came from another site, or a tool didn't send the gallery's `Origin`. Only the gallery's own pages can make changes. |

@@ -12,7 +12,7 @@
     "lint": "oxlint",
     "check": "npm run typecheck && npm run lint && wrangler pages functions build --outdir .wrangler/functions-check",
     "preview": "npm run build && wrangler pages dev --port 8788",
-    "deploy": "npm run build && wrangler pages deploy",
+    "deploy": "npm run build && wrangler pages deploy --branch main",
     "google:authorize": "node scripts/google-authorize.mjs"
   },
   "dependencies": {

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
-import { originalUrl, thumbnailUrl } from '../lib/api';
+import { fetchGeneration, originalUrl, thumbnailUrl } from '../lib/api';
 import type { MediaItem } from '../types';
 import {
   ChevronLeftIcon,
@@ -12,7 +12,7 @@ import {
   StarIcon,
   TrashIcon,
 } from './Icons';
-import { MetadataPanel } from './MetadataPanel';
+import { MetadataPanel, type FilterPick } from './MetadataPanel';
 
 const CONTROLS_HIDE_DELAY_MS = 2800;
 
@@ -28,6 +28,8 @@ interface ImageViewerProps {
   onToggleStar: (item: MediaItem) => void;
   onDelete: (item: MediaItem) => void;
   canDelete: boolean;
+  /** Show only files with this model / LoRA. */
+  onFilter: (pick: FilterPick) => void;
 }
 
 export const DELETE_UNAVAILABLE_HINT =
@@ -50,6 +52,7 @@ export function ImageViewer({
   onToggleStar,
   onDelete,
   canDelete,
+  onFilter,
 }: ImageViewerProps) {
   const item = items[index];
   const prev = index > 0 ? items[index - 1] : null;
@@ -120,6 +123,11 @@ export function ImageViewer({
     img.decoding = 'async';
     img.src = originalUrl(next);
   }, [next]);
+
+  // …and its generation data, so the details panel fills in instantly.
+  useEffect(() => {
+    if (next && infoOpen) fetchGeneration(next).catch(() => undefined);
+  }, [next, infoOpen]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -294,7 +302,7 @@ export function ImageViewer({
         </div>
       </div>
 
-      {infoOpen && <MetadataPanel item={item} onClose={onToggleInfo} />}
+      {infoOpen && <MetadataPanel item={item} onClose={onToggleInfo} onFilter={onFilter} />}
     </div>
   );
 }

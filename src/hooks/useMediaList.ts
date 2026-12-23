@@ -108,10 +108,10 @@ export function useMediaList(query: MediaQuery) {
     [runQueuedRefresh],
   );
 
-  const { folderId, recursive, sort, search, type, starredOnly } = query;
+  const { folderId, recursive, sort, search, type, starredOnly, model, lora } = query;
 
   useEffect(() => {
-    const current: MediaQuery = { folderId, recursive, sort, search, type, starredOnly };
+    const current: MediaQuery = { folderId, recursive, sort, search, type, starredOnly, model, lora };
     queryRef.current = current;
     const gen = ++generation.current;
     const controller = new AbortController();
@@ -137,7 +137,7 @@ export function useMediaList(query: MediaQuery) {
       .finally(() => release(gen));
 
     return () => controller.abort();
-  }, [folderId, recursive, sort, search, type, starredOnly, reloadToken, update, release, withoutHidden]);
+  }, [folderId, recursive, sort, search, type, starredOnly, model, lora, reloadToken, update, release, withoutHidden]);
 
   const reload = useCallback(() => setReloadToken((n) => n + 1), []);
 

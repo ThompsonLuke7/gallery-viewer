@@ -1,11 +1,13 @@
-import { MAX_BATCH_IDS, runBatch } from '../../lib/batch';
+import { MAX_TRASH_IDS } from '../../lib/batch';
 import type { Env } from '../../lib/env';
-import { canDeleteFiles, trashFile } from '../../lib/google-drive';
-import { HttpError, readIdList, readJsonBody } from '../../lib/http';
+import { canDeleteFiles } from '../../lib/google-drive';
+import { HttpError, json, readIdList, readJsonBody } from '../../lib/http';
+import { trashWithSidecars } from '../../lib/trash';
 
 /**
  * POST /api/files/trash  { ids: string[] }
- * Moves files to the owner's Google Drive trash (restorable for 30 days).
+ * Moves pictures and videos to the owner's Google Drive trash (restorable for 30 days), with the
+ * JSON sidecars nothing else uses. Each result lists the sidecars trashed with it.
  */
 export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
   if (!canDeleteFiles(env)) {
@@ -15,6 +17,6 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
       'Deleting needs a one-time Google sign-in for the folder owner. See "Enable deleting" in the README.',
     );
   }
-  const ids = readIdList((await readJsonBody(request)).ids, MAX_BATCH_IDS);
-  return runBatch(ids, (id) => trashFile(env, id));
+  const ids = readIdList((await readJsonBody(request)).ids, MAX_TRASH_IDS);
+  return json(await trashWithSidecars(env, ids));
 };

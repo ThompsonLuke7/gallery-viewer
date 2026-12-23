@@ -9,6 +9,14 @@ import type {
 } from '../../shared/types';
 import type { Env } from './env';
 import {
+  type FolderJson,
+  type IndexEntry,
+  type JsonFileRef,
+  MAX_SIDECAR_BYTES,
+  parseJsonText,
+  resolveIndexed,
+} from './generation';
+import {
   HttpError,
   MEDIA_SECURITY_HEADERS,
   contentDisposition,
@@ -584,6 +592,248 @@ function collectScope(tree: FolderTree, viewRootId: string, recursive: boolean, 
   return out;
 }
 
+/** The folders one gallery view covers, and how to query them. */
+export interface ViewScope {
+  tree: FolderTree;
+  ids: string[];
+  set: ReadonlySet<string>;
+  /** 'p' = name the folders in the query, 'g' = list everything and filter here (big trees). */
+  mode: 'p' | 'g';
+}
+
+export async function resolveViewScope(
+  env: Env,
+  folderId: string | null,
+  recursive: boolean,
+  excludedFolderIds: readonly string[],
+): Promise<ViewScope> {
+  let tree = await getFolderTree(env);
+  if (folderId && !tree.byId.has(folderId)) {
+    tree = await getFolderTree(env, 0); // maybe a folder created since the last refresh
+    if (!tree.byId.has(folderId)) {
+      throw new HttpError(404, 'folder_not_found', 'Folder not found.');
+    }
+  }
+  const excluded = new Set(excludedFolderIds);
+  const ids = folderId
+    ? collectScope(tree, folderId, recursive, excluded)
+    : collectScope(tree, tree.rootId, true, excluded);
+  // Small scopes are expressed directly in the Drive query. Very large folder trees would make
+  // the query too long, so those list everything the service account can see and filter here.
+  return { tree, ids, set: new Set(ids), mode: ids.length <= PARENT_QUERY_LIMIT ? 'p' : 'g' };
+}
+
+/** The gallery folder a file belongs to (its first parent inside the scope or tree). */
+export function folderOf(file: Pick<DriveFile, 'parents'>, folders: { has(id: string): boolean }): string | undefined {
+  return file.parents?.find((p) => folders.has(p));
+}
+
+/* -------------------------------------------------------------------------------------------- */
+/* JSON sidecars                                                                                 */
+/* -------------------------------------------------------------------------------------------- */
+
+const JSON_MIME = 'application/json';
+const JSON_CATALOG_TTL_MS = 30 * 1000;
+const MAX_JSON_PAGES = 20;
+
+export interface JsonCatalog {
+  rootId: string;
+  /** Folder ID → that folder's JSON files. */
+  byFolder: Map<string, Map<string, JsonFileRef>>;
+  /** True when there were too many files to list them all. */
+  truncated: boolean;
+  fetchedAt: number;
+}
+
+let jsonCatalogCache: JsonCatalog | null = null;
+
+function toJsonRef(file: DriveFile): JsonFileRef {
+  return { id: file.id, name: file.name, modifiedTime: file.modifiedTime ?? '', size: Number(file.size ?? 0) };
+}
+
+function addToFolderMap(map: Map<string, JsonFileRef>, file: DriveFile): void {
+  map.set(file.name.toLowerCase(), toJsonRef(file));
+}
+
+/** Every JSON file under the root, grouped by folder (cached briefly; one Drive call per 1000 files). */
+export async function getJsonCatalog(env: Env, tree: FolderTree, maxAgeMs = JSON_CATALOG_TTL_MS): Promise<JsonCatalog> {
+  const cached = jsonCatalogCache;
+  if (cached && cached.rootId === tree.rootId && Date.now() - cached.fetchedAt < maxAgeMs) return cached;
+
+  const byFolder = new Map<string, Map<string, JsonFileRef>>();
+  let pageToken: string | undefined;
+  let pages = 0;
+  do {
+    const page = await driveJson<DriveFileList>(
+      env,
+      '/files',
+      {
+        q: `mimeType = '${JSON_MIME}' and trashed = false`,
+        fields: 'nextPageToken,files(id,name,parents,modifiedTime,size)',
+        pageSize: 1000,
+        pageToken,
+        supportsAllDrives: true,
+        includeItemsFromAllDrives: true,
+      },
+      'list metadata files',
+    );
+    for (const file of page.files ?? []) {
+      const folderId = folderOf(file, tree.byId);
+      if (!folderId) continue;
+      let folder = byFolder.get(folderId);
+      if (!folder) byFolder.set(folderId, (folder = new Map()));
+      addToFolderMap(folder, file);
+    }
+    pageToken = page.nextPageToken;
+    pages++;
+  } while (pageToken && pages < MAX_JSON_PAGES);
+
+  const catalog: JsonCatalog = { rootId: tree.rootId, byFolder, truncated: Boolean(pageToken), fetchedAt: Date.now() };
+  jsonCatalogCache = catalog;
+  return catalog;
+}
+
+/** Forgets the cached JSON catalog after the gallery itself trashed or restored JSON files. */
+function invalidateJsonCatalog(): void {
+  jsonCatalogCache = null;
+}
+
+/** One folder's JSON files, straight from Drive (for the viewer, which wants the newest state). */
+export async function listFolderJson(env: Env, folderId: string): Promise<FolderJson> {
+  const page = await driveJson<DriveFileList>(
+    env,
+    '/files',
+    {
+      q: `'${folderId}' in parents and mimeType = '${JSON_MIME}' and trashed = false`,
+      fields: 'files(id,name,modifiedTime,size)',
+      pageSize: 1000,
+      supportsAllDrives: true,
+      includeItemsFromAllDrives: true,
+    },
+    'list folder metadata files',
+  );
+  const map = new Map<string, JsonFileRef>();
+  for (const file of page.files ?? []) addToFolderMap(map, file);
+  return map;
+}
+
+/** A folder's untrashed JSON files and media, as one delete sees them. */
+export interface FolderChildren {
+  json: Map<string, JsonFileRef>;
+  media: Array<Pick<DriveFile, 'id' | 'name'>>;
+}
+
+const MAX_CHILDREN_PAGES = 3;
+
+/**
+ * The JSON files and media directly inside `folderIds` (one Drive call per 1000 files). null when
+ * there are too many to list completely, so callers never act on a partial picture.
+ */
+export async function listFolderChildren(env: Env, folderIds: readonly string[]): Promise<Map<string, FolderChildren> | null> {
+  const out = new Map<string, FolderChildren>(folderIds.map((id) => [id, { json: new Map(), media: [] }]));
+  if (folderIds.length === 0) return out;
+  const parents = folderIds.map((id) => `'${id}' in parents`).join(' or ');
+  let pageToken: string | undefined;
+  let pages = 0;
+  do {
+    const page = await driveJson<DriveFileList>(
+      env,
+      '/files',
+      {
+        q: `(${parents}) and trashed = false and (mimeType = '${JSON_MIME}' or mimeType contains 'image/' or mimeType contains 'video/')`,
+        fields: 'nextPageToken,files(id,name,mimeType,parents,modifiedTime,size)',
+        pageSize: 1000,
+        pageToken,
+        supportsAllDrives: true,
+        includeItemsFromAllDrives: true,
+      },
+      'list folder contents',
+    );
+    for (const file of page.files ?? []) {
+      for (const parent of file.parents ?? []) {
+        const folder = out.get(parent);
+        if (!folder) continue;
+        if (file.mimeType === JSON_MIME) addToFolderMap(folder.json, file);
+        else if (mediaKindOf(file.mimeType)) folder.media.push({ id: file.id, name: file.name });
+      }
+    }
+    pageToken = page.nextPageToken;
+    pages++;
+  } while (pageToken && pages < MAX_CHILDREN_PAGES);
+  return pageToken ? null : out;
+}
+
+/** Downloads and parses a small JSON file. undefined when it isn't valid JSON. */
+export async function downloadJsonFile(env: Env, ref: JsonFileRef): Promise<unknown> {
+  if (ref.size > MAX_SIDECAR_BYTES) return undefined;
+  const res = await driveFetch(env, `${DRIVE_API}/files/${ref.id}?alt=media&supportsAllDrives=true`);
+  if (!res.ok) throw await driveError(res, 'download metadata file');
+  const declared = Number(res.headers.get('Content-Length') ?? 0);
+  if (declared > MAX_SIDECAR_BYTES) {
+    await res.body?.cancel();
+    return undefined;
+  }
+  const body = await res.text();
+  return body.length > MAX_SIDECAR_BYTES ? undefined : parseJsonText(body);
+}
+
+/** Model / LoRA filter for listings, built from the JSON catalog and the generation index. */
+export interface GenerationFilter {
+  catalog: JsonCatalog;
+  entries: ReadonlyMap<string, IndexEntry>;
+  model: string | null;
+  lora: string | null;
+}
+
+export function matchesGenerationFilter(file: DriveFile, folderId: string | undefined, filter: GenerationFilter): boolean {
+  const status = resolveIndexed(file.name, folderId ? filter.catalog.byFolder.get(folderId) : undefined, filter.entries);
+  if (status.state !== 'ok') return false;
+  if (filter.model !== null && status.entry.m !== filter.model) return false;
+  if (filter.lora !== null && !status.entry.l?.includes(filter.lora)) return false;
+  return true;
+}
+
+/* -------------------------------------------------------------------------------------------- */
+/* Counting                                                                                      */
+/* -------------------------------------------------------------------------------------------- */
+
+const MAX_COUNT_PAGES = 10;
+
+/**
+ * Every image/video in a scope with just the fields counting needs. Stops after 10,000 files
+ * (`truncated`), which keeps one request well inside the Workers subrequest limit.
+ */
+export async function scanScopeMedia(env: Env, scope: ViewScope): Promise<{ files: DriveFile[]; truncated: boolean }> {
+  const clauses = [MIME_CLAUSE.all, 'trashed = false'];
+  if (scope.mode === 'p') clauses.unshift(parentsClause(scope.ids));
+  const q = clauses.join(' and ');
+  const files: DriveFile[] = [];
+  let pageToken: string | undefined;
+  let pages = 0;
+  do {
+    const page = await driveJson<DriveFileList>(
+      env,
+      '/files',
+      {
+        q,
+        fields: 'nextPageToken,files(id,name,mimeType,parents,starred)',
+        pageSize: 1000,
+        pageToken,
+        supportsAllDrives: true,
+        includeItemsFromAllDrives: true,
+      },
+      'count media',
+    );
+    for (const file of page.files ?? []) {
+      if (scope.mode === 'g' && !folderOf(file, scope.set)) continue;
+      files.push(file);
+    }
+    pageToken = page.nextPageToken;
+    pages++;
+  } while (pageToken && pages < MAX_COUNT_PAGES);
+  return { files, truncated: Boolean(pageToken) };
+}
+
 /* -------------------------------------------------------------------------------------------- */
 /* File metadata                                                                                 */
 /* -------------------------------------------------------------------------------------------- */
@@ -601,7 +851,7 @@ function rememberFile(file: DriveFile): void {
   }
 }
 
-function mediaKindOf(mimeType: string): MediaKind | null {
+export function mediaKindOf(mimeType: string): MediaKind | null {
   if (mimeType.startsWith('image/')) return 'image';
   if (mimeType.startsWith('video/')) return 'video';
   return null;
@@ -702,6 +952,8 @@ export interface ListMediaOptions {
   starred: boolean;
   /** Folders hidden from aggregate views (with their subfolders). */
   excludedFolderIds: readonly string[];
+  /** Only files whose JSON sidecar names this model / LoRA. */
+  generation?: GenerationFilter | null;
   pageSize: number;
   cursor: string | null;
 }
@@ -753,38 +1005,36 @@ function decodeCursor(value: string): Cursor {
   throw new HttpError(400, 'invalid_cursor', 'The pagination cursor is no longer valid. Reload the list.');
 }
 
-function searchTerms(search: string): string[] {
+export function searchTerms(search: string): string[] {
   return search.toLowerCase().split(/\s+/).filter(Boolean).slice(0, 8);
 }
 
+export function nameMatches(name: string, terms: readonly string[]): boolean {
+  if (terms.length === 0) return true;
+  const lower = name.toLowerCase();
+  return terms.every((term) => lower.includes(term));
+}
+
 export async function listMedia(env: Env, options: ListMediaOptions): Promise<ImagesResponse> {
-  let tree = await getFolderTree(env);
-  if (options.folderId && !tree.byId.has(options.folderId)) {
-    tree = await getFolderTree(env, 0); // maybe a folder created since the last refresh
-    if (!tree.byId.has(options.folderId)) {
-      throw new HttpError(404, 'folder_not_found', 'Folder not found.');
-    }
-  }
-
-  const excluded = new Set(options.excludedFolderIds);
-  const scopeIds = options.folderId
-    ? collectScope(tree, options.folderId, options.recursive, excluded)
-    : collectScope(tree, tree.rootId, true, excluded);
-  const scope = new Set(scopeIds);
+  const { tree, ids: scopeIds, set: scope, mode } = await resolveViewScope(
+    env,
+    options.folderId,
+    options.recursive,
+    options.excludedFolderIds,
+  );
   const terms = searchTerms(options.search);
+  const generation = options.generation ?? null;
 
-  // Small scopes are expressed directly in the Drive query. Very large folder trees would make
-  // the query too long, so those list everything the service account can see and filter here.
-  const mode: Cursor['m'] = scopeIds.length <= PARENT_QUERY_LIMIT ? 'p' : 'g';
   const clauses = [MIME_CLAUSE[options.type], 'trashed = false'];
   if (mode === 'p') clauses.unshift(parentsClause(scopeIds));
   const q = clauses.join(' and ');
 
   // Drive can't do these filters itself: filename search because `name contains` only matches
-  // word prefixes, and stars because `starred = true` only works when the query names exactly
-  // one parent folder (OR-ed parents or no parents return nothing for folder-shared files). The
-  // `starred` field in results is accurate, so starred views scan the listing and filter here.
-  const filtered = mode === 'g' || terms.length > 0 || options.starred;
+  // word prefixes, stars because `starred = true` only works when the query names exactly one
+  // parent folder (OR-ed parents or no parents return nothing for folder-shared files), and
+  // models / LoRAs because they live in JSON sidecars. The `starred` field in results is
+  // accurate, so these views scan the listing and filter here.
+  const filtered = mode === 'g' || terms.length > 0 || options.starred || generation !== null;
 
   const cursor: Cursor = options.cursor
     ? decodeCursor(options.cursor)
@@ -829,11 +1079,11 @@ export async function listMedia(env: Env, options: ListMediaOptions): Promise<Im
   // Filtered scan: walk Drive pages, keep matches, and remember how far into the current page
   // we got so the next request resumes exactly there.
   const matches = (file: DriveFile) => {
-    if (mode === 'g' && !file.parents?.some((p) => scope.has(p))) return false;
+    const folderId = folderOf(file, scope);
+    if (!folderId) return false;
     if (options.starred && !file.starred) return false;
-    if (terms.length === 0) return true;
-    const name = file.name.toLowerCase();
-    return terms.every((term) => name.includes(term));
+    if (!nameMatches(file.name, terms)) return false;
+    return generation === null || matchesGenerationFilter(file, folderId, generation);
   };
 
   const collected: DriveFile[] = [];
@@ -902,19 +1152,34 @@ export async function setFileStarred(env: Env, id: string, starred: boolean): Pr
   rememberFile(updated);
 }
 
-/** Moves a file to the owner's Google Drive trash (restorable there for 30 days). */
-export async function trashFile(env: Env, id: string): Promise<void> {
+/** Moves a picture or video to the owner's Google Drive trash (restorable there for 30 days). */
+export async function trashFile(env: Env, id: string): Promise<DriveFile> {
   // Validate with the service account first: only files inside the gallery root may be touched.
-  await getMediaFile(env, id, 'any');
+  const { file } = await getMediaFile(env, id, 'any');
   await patchFile(env, id, { trashed: true }, 'owner', 'id,trashed');
   fileCache.delete(id);
+  return file;
 }
 
-/** Restores a file the gallery trashed. */
+/**
+ * Moves a JSON sidecar to the trash. Only for IDs that came from listing a folder inside the root
+ * (listFolderChildren), which is what confines it.
+ */
+export async function trashJsonFile(env: Env, id: string): Promise<void> {
+  await patchFile(env, id, { trashed: true }, 'owner', 'id,trashed');
+  invalidateJsonCatalog();
+}
+
+/** Restores a picture, video or JSON sidecar the gallery trashed (Undo). */
 export async function restoreFile(env: Env, id: string): Promise<void> {
-  const { file } = await getMediaFile(env, id, 'any', { allowCached: false, allowTrashed: true });
+  if (!isValidDriveId(id)) throw new HttpError(400, 'invalid_id', 'Invalid file ID.');
+  const file = await driveJson<DriveFile>(env, `/files/${id}`, { fields: FILE_FIELDS, supportsAllDrives: true }, 'get file');
+  const isJson = file.mimeType === JSON_MIME;
+  if (!isJson && !mediaKindOf(file.mimeType)) throw notFound();
+  await assertInsideRoot(env, file);
   if (file.trashed) await patchFile(env, id, { trashed: false }, 'owner', 'id,trashed');
   fileCache.delete(id);
+  if (isJson) invalidateJsonCatalog();
 }
 
 /* -------------------------------------------------------------------------------------------- */

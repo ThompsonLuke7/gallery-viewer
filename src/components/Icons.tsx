@@ -155,6 +155,10 @@ export function CheckCircleIcon({ checked = false, ...props }: IconProps & { che
   );
 }
 
+export function FilterIcon(props: IconProps) {
+  return <Svg {...props}><path d="M3.5 5h17l-6.5 7.6v5.2l-4 2.2v-7.4z" /></Svg>;
+}
+
 export function GridSmallIcon(props: IconProps) {
   return <Svg {...props}><path d="M4 4h4v4H4zM10 4h4v4h-4zM16 4h4v4h-4zM4 10h4v4H4zM10 10h4v4h-4zM16 10h4v4h-4zM4 16h4v4H4zM10 16h4v4h-4zM16 16h4v4h-4z" /></Svg>;
 }

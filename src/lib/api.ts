@@ -2,10 +2,13 @@ import type {
   ApiErrorBody,
   BatchResponse,
   FoldersResponse,
+  GenerationResponse,
+  GenerationScanResponse,
   ImagesResponse,
   MediaItem,
   MediaQuery,
   SettingsResponse,
+  SummaryResponse,
 } from '../types';
 
 export class ApiError extends Error {
@@ -91,12 +94,14 @@ export function saveFolderExcluded(folderId: string, excluded: boolean): Promise
   return requestJson<SettingsResponse>('/api/settings/excluded-folders', { body: { folderId, excluded } });
 }
 
-/** Must match MAX_BATCH_IDS on the server or stay below it. */
+/** Must stay at or below MAX_BATCH_IDS and MAX_TRASH_IDS on the server. */
 const BATCH_CHUNK = 10;
 
 export interface BatchOutcome {
   succeeded: string[];
   failed: Array<{ id: string; message: string }>;
+  /** Delete only: JSON sidecars trashed along with the files. */
+  sidecars: string[];
 }
 
 /** Sends a per-file operation in chunks, reporting progress; never throws for per-file failures. */
@@ -106,7 +111,9 @@ async function runChunked(
   extra: Record<string, unknown>,
   onProgress?: (done: number, total: number, outcome: BatchOutcome) => void,
 ): Promise<BatchOutcome> {
-  const outcome: BatchOutcome = { succeeded: [], failed: [] };
+  const outcome: BatchOutcome = { succeeded: [], failed: [], sidecars: [] };
+  // One chunk at a time: deleting decides whether a shared JSON file is still needed from what
+  // the earlier chunks left behind.
   for (let i = 0; i < ids.length; i += BATCH_CHUNK) {
     const chunk = ids.slice(i, i + BATCH_CHUNK);
     try {
@@ -114,6 +121,7 @@ async function runChunked(
       for (const result of res.results) {
         if (result.ok) outcome.succeeded.push(result.id);
         else outcome.failed.push({ id: result.id, message: result.error?.message ?? 'Failed.' });
+        if (result.sidecars) outcome.sidecars.push(...result.sidecars);
       }
     } catch (err) {
       const message = toApiError(err).message;
@@ -135,27 +143,68 @@ export function trashFiles(
   return runChunked('/api/files/trash', ids, {}, onProgress);
 }
 
+/** Takes files (and JSON sidecars) the gallery trashed back out of the trash. */
 export function restoreFiles(ids: string[]): Promise<BatchOutcome> {
   return runChunked('/api/files/restore', ids, {});
 }
 
-export function fetchImages(
-  query: MediaQuery & { pageSize: number; cursor?: string | null },
-  signal?: AbortSignal,
-): Promise<ImagesResponse> {
-  const params = new URLSearchParams({
-    sort: query.sort,
-    type: query.type,
-    pageSize: String(query.pageSize),
-  });
+/** Filter parameters shared by /api/images and /api/summary. */
+function viewParams(query: Omit<MediaQuery, 'sort'>): URLSearchParams {
+  const params = new URLSearchParams({ type: query.type });
   if (query.folderId) {
     params.set('folder', query.folderId);
     params.set('recursive', query.recursive ? '1' : '0');
   }
   if (query.search) params.set('q', query.search);
   if (query.starredOnly) params.set('starred', '1');
+  if (query.model) params.set('model', query.model);
+  if (query.lora) params.set('lora', query.lora);
+  return params;
+}
+
+export function fetchImages(
+  query: MediaQuery & { pageSize: number; cursor?: string | null },
+  signal?: AbortSignal,
+): Promise<ImagesResponse> {
+  const params = viewParams(query);
+  params.set('sort', query.sort);
+  params.set('pageSize', String(query.pageSize));
   if (query.cursor) params.set('cursor', query.cursor);
   return getJson<ImagesResponse>(`/api/images?${params}`, signal);
+}
+
+export function fetchSummary(query: Omit<MediaQuery, 'sort'>, signal?: AbortSignal): Promise<SummaryResponse> {
+  return getJson<SummaryResponse>(`/api/summary?${viewParams(query)}`, signal);
+}
+
+/** Reads a batch of unread JSON sidecars on the server (the given folder's first). */
+export function scanGenerationMetadata(folderId: string | null, recursive: boolean): Promise<GenerationScanResponse> {
+  return requestJson<GenerationScanResponse>('/api/generation/scan', { body: { folder: folderId, recursive } });
+}
+
+const GENERATION_CACHE_MAX = 200;
+const generationCache = new Map<string, Promise<GenerationResponse>>();
+
+/**
+ * Generation settings from a file's JSON sidecar. Cached per file version, so flipping back and
+ * forth in the viewer (and the prefetch of the next file) costs one request each.
+ */
+export function fetchGeneration(item: MediaItem): Promise<GenerationResponse> {
+  const key = `${item.id}|${item.modifiedTime ?? ''}`;
+  const cached = generationCache.get(key);
+  if (cached) {
+    generationCache.delete(key);
+    generationCache.set(key, cached);
+    return cached;
+  }
+  const request = getJson<GenerationResponse>(`/api/generation/${encodeURIComponent(item.id)}`);
+  generationCache.set(key, request);
+  request.catch(() => generationCache.delete(key));
+  if (generationCache.size > GENERATION_CACHE_MAX) {
+    const oldest = generationCache.keys().next().value;
+    if (oldest !== undefined) generationCache.delete(oldest);
+  }
+  return request;
 }
 
 /** Thumbnail URL; `size` is the longest edge in px. The version suffix busts the browser cache when the file changes. */
